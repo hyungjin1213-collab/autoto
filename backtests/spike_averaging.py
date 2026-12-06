@@ -136,30 +136,33 @@ def backtest(daily_by_code, p, start=None):
 def portfolio(trades, slots=10):
     """자금을 slots 칸으로 나눠 칸마다 한 매매씩. 신호가 몰리면 거래대금 큰 순서로, 칸이 없으면 건너뜀.
 
-    칸 하나 = 초기자금/slots 를 '물타기까지 포함한 금액'으로 묶어둡니다 (복리 없음).
-    반환: (월별 손익률 Series, 실제로 들어간 매매 수)
+    들어갈 때마다 그 시점 계좌(확정 손익 반영)의 1/slots 를 '물타기까지 포함한 금액'으로 묶습니다 (복리).
+    반환: (청산일별 계좌 가치 Series, 실제로 들어간 매매 수)
     """
+    import heapq
+
     done = trades[trades["reason"] != "보유중"].sort_values(["entry_date", "amount"], ascending=[True, False])
-    free_at = [pd.Timestamp.min.date()] * slots
-    pnl_by_month, taken = {}, 0
-    for t in done.itertuples():
-        k = next((k for k, d in enumerate(free_at) if d < t.entry_date), None)
-        if k is None:
+    equity, pending, curve, taken = 1.0, [], {}, 0  # pending: (exit_date, seq, pnl)
+    for seq, t in enumerate(done.itertuples()):
+        while pending and pending[0][0] < t.entry_date:  # 오늘 이전에 끝난 매매를 계좌에 반영
+            day, _, pnl = heapq.heappop(pending)
+            equity += pnl
+            curve[day] = equity
+        if len(pending) >= slots:
             continue
-        free_at[k] = t.exit_date
+        heapq.heappush(pending, (t.exit_date, seq, equity / slots * t.ret_on_reserved))
         taken += 1
-        month = str(pd.Timestamp(t.exit_date).to_period("M"))
-        pnl_by_month[month] = pnl_by_month.get(month, 0.0) + t.ret_on_reserved / slots
-    s = pd.Series(pnl_by_month).sort_index()
-    return s, taken
+    for day, _, pnl in sorted(pending):
+        equity += pnl
+        curve[day] = equity
+    return pd.Series(curve, dtype=float).sort_index(), taken
 
 
 def summarize(trades, slots):
     done = trades[trades["reason"] != "보유중"]
     if done.empty:
         return {"매매수": 0}
-    monthly, taken = portfolio(trades, slots)
-    equity = 1 + monthly.cumsum()
+    equity, taken = portfolio(trades, slots)
     return {
         "매매수": len(done),
         "승률(수익 마감)": (done["ret_on_spent"] > 0).mean(),
@@ -222,8 +225,9 @@ def main(argv=None):
     table = {}
     for name, vp in variants(p).items():
         trades = backtest(data, vp, start=first)
+        if not trades.empty:
+            trades.round(4).to_csv(args.out / f"trades_{name[0]}.csv", index=False, encoding="utf-8-sig")
         if name.startswith("A") and not trades.empty:
-            trades.round(4).to_csv(args.out / "trades.csv", index=False, encoding="utf-8-sig")
             done = trades[trades["reason"] != "보유중"]
             by_year = done.groupby(pd.to_datetime(done["entry_date"]).dt.year).agg(
                 매매수=("ret_on_reserved", "size"), 승률=("ret_on_spent", lambda r: (r > 0).mean()),
